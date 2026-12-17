@@ -111,6 +111,15 @@ struct GatewaySheet: View {
                     Text("客户端请求头需带：Authorization: Bearer \(store.gateway.apiKey)")
                         .font(.caption).foregroundColor(.secondary)
                 }
+                Section("上游地址") {
+                    TextField("https://your-gateway.example.com/v1", text: $store.gateway.upstreamBase)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.body, design: .monospaced))
+                    Text("账号池把请求转发到 上游 /v1/chat/completions（OpenAI 兼容；留空则转发返回 502）")
+                        .font(.caption).foregroundColor(.secondary)
+                }
                 Section("地址") {
                     LabeledContent("本机", value: store.localBase)
                     LabeledContent("局域网", value: store.lanBase)

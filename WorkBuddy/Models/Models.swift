@@ -78,6 +78,7 @@ struct EgressConfig: Codable {
 struct GatewayConfig: Codable {
     var port: Int = 8788
     var apiKey: String = "sk-workbuddy-local"
+    var upstreamBase: String = ""            // OpenAI 兼容上游，如 https://host/v1；留空则转发返回 502
     var allowLAN: Bool = false            // 是否绑定 0.0.0.0
     var autoStartOnLaunch: Bool = true
     var noTraceLogin: Bool = true         // 无痕登录

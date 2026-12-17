@@ -11,9 +11,7 @@ final class UpstreamRouter {
         var tokens: Int
     }
 
-    /// 上游基址模板（对应 workbuddy 网页端 / 团队端，实际值从账号配置里取）
-    /// 形如 https://{upstream_host}/api/{path}
-    var upstreamTemplate: String = "https://[UPSTREAM_HOST]"
+    /// 上游基址从 GatewayConfig.upstreamBase 读取（「我的 → 网关与密钥」设置）
 
     private var cursor = 0
     private var failureStreak: [UUID: Int] = [:]
@@ -53,9 +51,19 @@ final class UpstreamRouter {
     func forward(body: Data,
                  account: WbAccount,
                  config: EgressConfig,
+                 upstreamBase: String,
                  completion: @escaping (RouteResult) -> Void) {
 
-        var req = URLRequest(url: URL(string: upstreamTemplate)!.appendingPathComponent("v1/chat/completions"))
+        var base = upstreamBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        let path = base.hasSuffix("/v1") ? "chat/completions" : "v1/chat/completions"
+        guard !base.isEmpty, let url = URL(string: base + "/" + path) else {
+            completion(RouteResult(status: 502,
+                                   body: Self.errJSON("upstream not configured — 在「我的 → 网关与密钥」填写上游地址", code: "no_upstream"),
+                                   model: nil, tokens: 0))
+            return
+        }
+        var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(account.token)", forHTTPHeaderField: "Authorization")

@@ -129,7 +129,7 @@ final class AppStore: ObservableObject {
             tokens: 0
         )
 
-        router.forward(body: body, account: acc, config: egress) { r in
+        router.forward(body: body, account: acc, config: egress, upstreamBase: gateway.upstreamBase) { r in
             result = r
             sem.signal()
         }
