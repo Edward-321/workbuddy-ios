@@ -6,7 +6,13 @@ struct WbAccount: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var alias: String                  // 备注名，例如 "国内-1"
     var phone: String
-    var token: String
+    var token: String                  // accessToken
+    var refreshToken: String = ""
+    var uid: String = ""               // workbuddy uid（真实账号导入后有值）
+    var enterpriseId: String = ""
+    var domain: String = ""
+    var realm: String = ""             // "" / "cn" / "global"
+    var expiresAt: Double = 0          // accessToken 过期时刻（epoch 秒）
     var region: AccountRegion = .domestic
     var enabled: Bool = true
     var credits: Int = 0               // 剩余积分
@@ -23,6 +29,51 @@ struct WbAccount: Identifiable, Codable, Equatable {
         case signing = "签到中"
         case expired = "凭证失效"
         case unknown = "未知"
+    }
+
+    init(alias: String, phone: String, token: String = "",
+         refreshToken: String = "", uid: String = "", enterpriseId: String = "",
+         domain: String = "", realm: String = "", expiresAt: Double = 0,
+         region: AccountRegion = .domestic, credits: Int = 0,
+         enabled: Bool = true, state: AccountState = .unknown) {
+        self.alias = alias
+        self.phone = phone
+        self.token = token
+        self.refreshToken = refreshToken
+        self.uid = uid
+        self.enterpriseId = enterpriseId
+        self.domain = domain
+        self.realm = realm
+        self.expiresAt = expiresAt
+        self.region = region
+        self.credits = credits
+        self.enabled = enabled
+        self.state = state
+    }
+
+    // MARK: Codable（旧持久化数据缺新字段时按默认值解码，不丢数据）
+    private enum CodingKeys: String, CodingKey {
+        case id, alias, phone, token, refreshToken, uid, enterpriseId, domain, realm
+        case expiresAt, region, enabled, credits, lastSign, state
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        alias = try c.decodeIfPresent(String.self, forKey: .alias) ?? ""
+        phone = try c.decodeIfPresent(String.self, forKey: .phone) ?? ""
+        token = try c.decodeIfPresent(String.self, forKey: .token) ?? ""
+        refreshToken = try c.decodeIfPresent(String.self, forKey: .refreshToken) ?? ""
+        uid = try c.decodeIfPresent(String.self, forKey: .uid) ?? ""
+        enterpriseId = try c.decodeIfPresent(String.self, forKey: .enterpriseId) ?? ""
+        domain = try c.decodeIfPresent(String.self, forKey: .domain) ?? ""
+        realm = try c.decodeIfPresent(String.self, forKey: .realm) ?? ""
+        expiresAt = try c.decodeIfPresent(Double.self, forKey: .expiresAt) ?? 0
+        region = try c.decodeIfPresent(AccountRegion.self, forKey: .region) ?? .domestic
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        credits = try c.decodeIfPresent(Int.self, forKey: .credits) ?? 0
+        lastSign = try c.decodeIfPresent(Date.self, forKey: .lastSign)
+        state = try c.decodeIfPresent(AccountState.self, forKey: .state) ?? .unknown
     }
 }
 

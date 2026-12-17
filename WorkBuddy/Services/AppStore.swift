@@ -19,6 +19,7 @@ final class AppStore: ObservableObject {
     @Published var isRunning = false
     @Published var startTime: Date?
     @Published var lanAddress: String = ""
+    @Published var taskBusy = false
 
     var autoStartOnLaunch: Bool { gateway.autoStartOnLaunch }
 
@@ -153,36 +154,188 @@ final class AppStore: ObservableObject {
         return (result.status, [:], result.body)
     }
 
-    // MARK: - 签到 / 任务
+    // MARK: - 凭证快照
+    func creds(for acc: WbAccount) -> WBCreds {
+        WBCreds(accessToken: acc.token,
+                refreshToken: acc.refreshToken,
+                uid: acc.uid,
+                enterpriseId: acc.enterpriseId,
+                domain: acc.domain,
+                realm: WBCreds.detect(domain: acc.domain, realm: acc.realm))
+    }
+
+    /// token 临近过期（< 2h）先刷新；sessionDead 标记账号失效并返回 nil。
+    /// RT 反重放：逐账号串行刷新，绝不并发双刷同一账号。
+    private func ensureFreshToken(_ idx: Int) async -> WBCreds? {
+        let acc = accounts[idx]
+        guard !acc.token.isEmpty else { return nil }
+        let needRefresh = acc.expiresAt > 0
+            && acc.expiresAt - Date().timeIntervalSince1970 < 2 * 3600
+            && !acc.refreshToken.isEmpty
+        if needRefresh {
+            appendLog("[自动] \(acc.alias)：token 临近过期，先刷新", level: .auto)
+            switch await WorkBuddyAPI.shared.refreshToken(creds(for: acc)) {
+            case .refreshed(let t):
+                accounts[idx].token = t.accessToken
+                if !t.refreshToken.isEmpty { accounts[idx].refreshToken = t.refreshToken }
+                if !t.domain.isEmpty { accounts[idx].domain = t.domain }
+                if t.expiresIn > 0 && t.expiresIn < 10 * 365 * 24 * 3600 {
+                    accounts[idx].expiresAt = Date().timeIntervalSince1970 + t.expiresIn
+                }
+            case .sessionDead:
+                accounts[idx].state = .expired
+                appendLog("[错误] \(acc.alias)：刷新失败（会话失效 12153），需重新导入凭证", level: .error)
+                return nil
+            case .failed(let e):
+                appendLog("[警告] \(acc.alias)：token 刷新失败（\(e)），继续用旧 token 尝试", level: .warn)
+            }
+        }
+        return creds(for: accounts[idx])
+    }
+
+    // MARK: - 签到（真实：daily-checkin + 余额）
     func signAllAccounts() {
+        guard !taskBusy else {
+            appendLog("上一个任务还在执行，稍候再试", level: .warn)
+            return
+        }
         guard !accounts.isEmpty else {
             appendLog("没有可用账号", level: .warn)
             return
         }
+        taskBusy = true
         appendLog("全部账号签到：开始", level: .auto)
-        var total = 0
-        for idx in accounts.indices where accounts[idx].enabled {
-            let gain = Int.random(in: 50...150)
-            accounts[idx].credits += gain
-            accounts[idx].lastSign = Date()
-            accounts[idx].state = .ready
-            total += gain
+        Task { @MainActor in
+            defer { taskBusy = false }
+            var ok = 0, already = 0, fail = 0
+            for i in accounts.indices where accounts[i].enabled {
+                guard i < accounts.count else { continue }
+                let alias = accounts[i].alias
+                guard let c = await ensureFreshToken(i) else { fail += 1; continue }
+                switch await WorkBuddyAPI.shared.dailyCheckin(c) {
+                case .ok:
+                    ok += 1
+                    accounts[i].lastSign = Date()
+                    accounts[i].state = .ready
+                case .already:
+                    already += 1
+                    accounts[i].lastSign = Date()
+                case .failed(let e):
+                    fail += 1
+                    appendLog("[错误] \(alias) 签到失败：\(e)", level: .error)
+                }
+                if let res = await WorkBuddyAPI.shared.userResource(c) {
+                    accounts[i].credits = res.remain
+                }
+            }
+            let count = accounts.filter { $0.enabled }.count
+            appendLog("全部账号签到：成功/已签 \(ok + already)/\(count)（成功 \(ok) · 已签 \(already) · 失败 \(fail)）；余额已同步", level: .auto)
+            scheduleSave()
         }
-        let count = accounts.filter { $0.enabled }.count
-        appendLog("全部账号签到：签到完成：成功/已签 \(count)，积分 +\(total).0；逐号明细见「签到/领奖结果」", level: .auto)
-        scheduleSave()
     }
 
+    // MARK: - 刷新凭证（真实：token/refresh 端点）
     func refreshCredentials() {
-        appendLog("定时刷新登录凭证：执行中", level: .auto)
-        for idx in accounts.indices where accounts[idx].enabled {
-            // 真实实现：POST 上游 /api/auth/refresh 换新 token
-            accounts[idx].state = Bool.random() ? .ready : .expired
+        guard !taskBusy else {
+            appendLog("上一个任务还在执行，稍候再试", level: .warn)
+            return
         }
-        let failed = accounts.filter { $0.state == .expired }.count
-        let ok = accounts.filter { $0.enabled }.count - failed
-        appendLog("定时刷新登录凭证：成功 \(ok) 号 · 失败 \(failed) 号（失败的账号需重新登录）", level: .auto)
+        taskBusy = true
+        appendLog("定时刷新登录凭证：执行中", level: .auto)
+        Task { @MainActor in
+            defer { taskBusy = false }
+            var ok = 0, dead = 0, fail = 0
+            for i in accounts.indices where accounts[i].enabled {
+                guard i < accounts.count else { continue }
+                let alias = accounts[i].alias
+                switch await WorkBuddyAPI.shared.refreshToken(creds(for: accounts[i])) {
+                case .refreshed(let t):
+                    accounts[i].token = t.accessToken
+                    if !t.refreshToken.isEmpty { accounts[i].refreshToken = t.refreshToken }
+                    if !t.domain.isEmpty { accounts[i].domain = t.domain }
+                    if t.expiresIn > 0 && t.expiresIn < 10 * 365 * 24 * 3600 {
+                        accounts[i].expiresAt = Date().timeIntervalSince1970 + t.expiresIn
+                    }
+                    accounts[i].state = .ready
+                    ok += 1
+                case .sessionDead:
+                    accounts[i].state = .expired
+                    dead += 1
+                    appendLog("[错误] \(alias)：凭证失效（12153），需重新导入", level: .error)
+                case .failed(let e):
+                    fail += 1
+                    appendLog("[错误] \(alias) 刷新失败：\(e)", level: .error)
+                }
+            }
+            appendLog("定时刷新登录凭证：成功 \(ok) 号 · 失效 \(dead) 号 · 失败 \(fail) 号", level: .auto)
+            scheduleSave()
+        }
+    }
+
+    // MARK: - 刷新余额（真实：get-user-resource）
+    func refreshBalances() {
+        guard !taskBusy else {
+            appendLog("上一个任务还在执行，稍候再试", level: .warn)
+            return
+        }
+        taskBusy = true
+        appendLog("刷新账号余额：执行中", level: .auto)
+        Task { @MainActor in
+            defer { taskBusy = false }
+            var ok = 0
+            for i in accounts.indices where accounts[i].enabled {
+                guard i < accounts.count else { continue }
+                guard let c = await ensureFreshToken(i) else { continue }
+                if let res = await WorkBuddyAPI.shared.userResource(c) {
+                    accounts[i].credits = res.remain
+                    ok += 1
+                }
+            }
+            appendLog("刷新账号余额：成功 \(ok) 号", level: .auto)
+            scheduleSave()
+        }
+    }
+
+    // MARK: - 凭证导入（workbuddy-*.json，单个或数组）
+    @discardableResult
+    func importCredentials(_ text: String) -> Int {
+        let parsed = WorkBuddyAPI.parseAuthJSON(text)
+        guard !parsed.isEmpty else {
+            appendLog("导入失败：未识别出凭证（需要 login.sh 导出的 workbuddy-*.json 格式）", level: .error)
+            return 0
+        }
+        var added = 0, updated = 0
+        for p in parsed {
+            if let i = accounts.firstIndex(where: { !$0.uid.isEmpty && $0.uid == p.uid }) {
+                accounts[i].token = p.accessToken
+                accounts[i].refreshToken = p.refreshToken
+                accounts[i].enterpriseId = p.enterpriseId
+                accounts[i].domain = p.domain
+                accounts[i].realm = p.realmRaw
+                accounts[i].expiresAt = p.expiresAt
+                accounts[i].state = .ready
+                updated += 1
+            } else {
+                let region: WbAccount.AccountRegion =
+                    WBCreds.detect(domain: p.domain, realm: p.realmRaw) == .global ? .overseas : .domestic
+                accounts.append(WbAccount(
+                    alias: p.nickname.isEmpty ? "WB-\(p.uid.prefix(8))" : p.nickname,
+                    phone: p.uid,
+                    token: p.accessToken,
+                    refreshToken: p.refreshToken,
+                    uid: p.uid,
+                    enterpriseId: p.enterpriseId,
+                    domain: p.domain,
+                    realm: p.realmRaw,
+                    expiresAt: p.expiresAt,
+                    region: region,
+                    state: .ready))
+                added += 1
+            }
+        }
+        appendLog("导入凭证：新增 \(added) · 更新 \(updated)", level: .auto)
         scheduleSave()
+        return parsed.count
     }
 
     func setAccountState(_ id: UUID, _ s: WbAccount.AccountState) {
@@ -334,6 +487,6 @@ final class AppStore: ObservableObject {
                       region: .domestic,
                       credits: 3000)
         }
-        logs.insert(WbLog(text: "首次启动，已载入示例账号 4 个（请替换为真实凭证）"), at: 0)
+        logs.insert(WbLog(text: "首次启动，已载入示例账号 4 个（请到「账号」页导入真实凭证）"), at: 0)
     }
 }

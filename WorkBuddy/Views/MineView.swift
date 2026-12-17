@@ -66,7 +66,7 @@ struct MineView: View {
                     WBCard(padding: 0) {
                         VStack(spacing: 0) {
                             SettingRow(icon: "info", title: "当前版本",
-                                       subtitle: "v1.0.0 · build 100 · TrollStore / 自签适配",
+                                       subtitle: "v1.1.0 · build 110 · 真实签到 · 刷新 · 余额",
                                        action: { showVersion = true })
                             WBDivider().padding(.leading, 58)
                             SettingRow(icon: "text.bubble", title: "交流群",

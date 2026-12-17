@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - 账号
 struct AccountsView: View {
     @EnvironmentObject var store: AppStore
-    @State private var editing: WbAccount?
+    @State private var showImport = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -21,8 +21,11 @@ struct AccountsView: View {
                                     .font(.system(size: 11))
                                     .foregroundColor(stateColor(acc.state))
                             }
-                            Text("\(acc.phone) · \(acc.region.rawValue) · 积分 \(acc.credits)")
-                                .font(.system(size: 12)).foregroundColor(.secondary)
+                            Text(acc.uid.isEmpty
+                                 ? "\(acc.phone) · \(acc.region.rawValue) · 积分 \(acc.credits)"
+                                 : "\(acc.uid) · \(acc.region.rawValue) · 积分 \(acc.credits)")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(.secondary)
                             if let t = acc.lastSign {
                                 Text("上次签到 \(HomeView.fmt(t))").font(.system(size: 11)).foregroundColor(.secondary)
                             }
@@ -42,14 +45,22 @@ struct AccountsView: View {
 
                 Section {
                     Button {
+                        showImport = true
+                    } label: { Label("导入凭证 JSON（workbuddy-*.json）", systemImage: "square.and.arrow.down") }
+
+                    Button {
                         store.accounts.append(WbAccount(alias: "新账号-\(store.accounts.count + 1)",
                                                         phone: "138****0000",
                                                         token: "tk_new"))
-                    } label: { Label("添加账号", systemImage: "plus.circle.fill") }
+                    } label: { Label("手动添加账号", systemImage: "plus.circle.fill") }
 
                     Button {
                         store.signAllAccounts()
                     } label: { Label("全部一键签到", systemImage: "checkmark.seal.fill") }
+
+                    Button {
+                        store.refreshBalances()
+                    } label: { Label("刷新全部余额", systemImage: "creditcard.fill") }
 
                     Button {
                         store.refreshCredentials()
@@ -60,6 +71,7 @@ struct AccountsView: View {
             .background(Color.wbPageBg)
         }
         .background(Color.wbPageBg)
+        .sheet(isPresented: $showImport) { ImportSheet() }
     }
 
     private func stateColor(_ s: WbAccount.AccountState) -> Color {
@@ -68,6 +80,40 @@ struct AccountsView: View {
         case .signing: return .wbBlue
         case .expired: return .red
         case .unknown: return .secondary
+        }
+    }
+}
+
+// MARK: - 凭证导入
+struct ImportSheet: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) var dismiss
+    @State private var text = ""
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 8) {
+                TextEditor(text: $text)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(maxHeight: .infinity)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
+                Text("支持 login.sh 导出的 workbuddy-*.json：单个对象或数组\n格式 {\"account\":{\"uid\",…},\"auth\":{\"accessToken\",\"refreshToken\",…}}")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.bottom, 8)
+            }
+            .navigationTitle("导入凭证 JSON")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("导入") {
+                        _ = store.importCredentials(text)
+                        dismiss()
+                    }
+                }
+            }
         }
     }
 }

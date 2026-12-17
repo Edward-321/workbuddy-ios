@@ -1,0 +1,319 @@
+import Foundation
+import CryptoKit
+
+// MARK: - Realm
+enum WBRealm {
+    case cn, global
+}
+
+/// 账号凭证快照（出站请求用）
+struct WBCreds {
+    var accessToken: String
+    var refreshToken: String
+    var uid: String
+    var enterpriseId: String
+    var domain: String
+    var realm: WBRealm
+
+    /// realm 判定：显式 global 或 domain 落在 workbuddy.ai 家族（与 workbuddy2api 同口径）
+    static func detect(domain: String, realm: String) -> WBRealm {
+        if realm.trimmingCharacters(in: .whitespaces).lowercased() == "global" { return .global }
+        let d = domain.lowercased().trimmingCharacters(in: .whitespaces)
+        if d == "workbuddy.ai" || d.hasSuffix(".workbuddy.ai") { return .global }
+        return .cn
+    }
+}
+
+enum WBCheckinOutcome {
+    case ok
+    case already
+    case failed(String)
+}
+
+struct WBTokenPair {
+    var accessToken: String
+    var refreshToken: String
+    var expiresIn: Double
+    var domain: String
+}
+
+enum WBRefreshOutcome {
+    case refreshed(WBTokenPair)
+    case sessionDead          // 12153：RT 链作废，需人工重新登录/导入
+    case failed(String)
+}
+
+struct WBResource {
+    var remain = 0
+    var used = 0
+    var size = 0
+}
+
+// MARK: - 官方上游客户端
+/// 协议移植自 workbuddy2api-panel（internal/upstream）：
+/// - 签到  POST {billing}/v2/billing/meter/daily-checkin（global 先打无 /v2，404 回退）
+/// - 余额  POST {billing}/v2/billing/meter/get-user-resource（ProductCode p_tcaca）
+/// - 刷新  POST {chat}/v2/plugin/auth/token/refresh（X-Refresh-Token 头，反重放：切勿并发双刷）
+/// 信封统一 {"code":0,"msg":"","data":{...}}；code!=0 或 HTTP≥400 为业务错误。
+final class WorkBuddyAPI {
+    static let shared = WorkBuddyAPI()
+
+    private let session: URLSession
+
+    private init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 90
+        session = URLSession(configuration: cfg)
+    }
+
+    // MARK: 常量（对齐 workbuddy2api-panel 默认官方桌面端指纹）
+    static let clientVersion = "5.5.4"
+    static let cliVersion = "2.137.1"
+
+    static func chatBase(_ r: WBRealm) -> String {
+        r == .global ? "https://www.workbuddy.ai" : "https://copilot.tencent.com"
+    }
+    static func billingBase(_ r: WBRealm) -> String {
+        r == .global ? "https://www.workbuddy.ai" : "https://www.codebuddy.cn"
+    }
+    static func origin(_ r: WBRealm) -> String {
+        r == .global ? "https://www.workbuddy.ai" : "https://www.codebuddy.cn"
+    }
+    static func workBuddyUA(_ r: WBRealm) -> String {
+        r == .global
+            ? "WorkBuddy/\(clientVersion) WorkBuddy AI/\(clientVersion) CLI/\(cliVersion)"
+            : "WorkBuddy/\(clientVersion) WorkBuddy/\(clientVersion) CLI/\(cliVersion)"
+    }
+    static var billingUA: String { "WorkBuddy/\(clientVersion)" }
+
+    /// 账号级稳定设备指纹：跨重启恒定、账号间互异（盐与 workbuddy2api 一致）
+    static func stableID(uid: String, purpose: String) -> String {
+        let sum = SHA256.hash(data: Data("wb2a:\(purpose):\(uid)".utf8))
+        return sum.prefix(18).map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - 请求头
+    private func commonHeaders(_ a: WBCreds, accept: String = "application/json") -> [String: String] {
+        var h: [String: String] = [
+            "Content-Type": "application/json",
+            "Accept": accept,
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": Self.origin(a.realm),
+            "Referer": Self.origin(a.realm) + "/",
+            "User-Agent": Self.workBuddyUA(a.realm),
+            "X-CodeBuddy-Request": "1",
+            "Accept-Language": a.realm == .global ? "en-US" : "zh-CN",
+        ]
+        if !a.uid.isEmpty {
+            h["X-Machine-ID"] = Self.stableID(uid: a.uid, purpose: "machine")
+            h["X-Session-ID"] = Self.stableID(uid: a.uid, purpose: "session")
+        }
+        return h
+    }
+
+    private func billingHeaders(_ a: WBCreds) -> [String: String] {
+        var h = commonHeaders(a)
+        h["User-Agent"] = Self.billingUA          // billing 域单段 UA
+        h["Authorization"] = "Bearer \(a.accessToken)"
+        if !a.uid.isEmpty { h["X-User-Id"] = a.uid }
+        if !a.enterpriseId.isEmpty {
+            h["X-Enterprise-Id"] = a.enterpriseId
+            h["X-Tenant-Id"] = a.enterpriseId
+        }
+        if !a.domain.isEmpty { h["X-Domain"] = a.domain }
+        return h
+    }
+
+    private func refreshHeaders(_ a: WBCreds) -> [String: String] {
+        var h = commonHeaders(a)
+        h["Authorization"] = "Bearer \(a.accessToken)"
+        h["X-Refresh-Token"] = a.refreshToken     // 只允许出现在 refresh 端点
+        if !a.enterpriseId.isEmpty { h["X-Enterprise-Id"] = a.enterpriseId }
+        h["X-Auth-Refresh-Source"] = "plugin"
+        return h
+    }
+
+    // MARK: - HTTP
+    @discardableResult
+    private func post(_ url: String, headers: [String: String], body: [String: Any]? = nil)
+        async -> (status: Int, obj: [String: Any]) {
+        guard let u = URL(string: url) else { return (0, [:]) }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        if let body {
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        } else {
+            req.httpBody = Data("{}".utf8)
+        }
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            return (status, obj)
+        } catch {
+            return (0, ["msg": error.localizedDescription])
+        }
+    }
+
+    private static func isSessionDeadBody(_ status: Int, _ obj: [String: Any]) -> Bool {
+        guard status == 401 || (status >= 400 && status < 500) else { return false }
+        let msg = (obj["msg"] as? String) ?? ""
+        let blob = msg + " " + String(describing: obj["data"] ?? "")
+        return blob.contains("12153")
+            || blob.lowercased().contains("offline user session not found")
+            || msg.lowercased().contains("refresh token is invalid")
+    }
+
+    // MARK: - 每日签到
+    func dailyCheckin(_ a: WBCreds) async -> WBCheckinOutcome {
+        let paths: [String] = a.realm == .global
+            ? ["/billing/meter/daily-checkin", "/v2/billing/meter/daily-checkin"]
+            : ["/v2/billing/meter/daily-checkin"]
+        let base = Self.billingBase(a.realm)
+        for p in paths {
+            let (status, obj) = await post(base + p, headers: billingHeaders(a), body: [:])
+            if status == 404 || status == 405 { continue }   // global 路径回退
+            if status == 0 { return .failed("网络错误 \((obj["msg"] as? String) ?? "")") }
+            let code = obj["code"] as? Int ?? -1
+            let msg = (obj["msg"] as? String) ?? ""
+            if code == 0 { return .ok }
+            let joined = "\(msg) code=\(code)"
+            let lower = joined.lowercased()
+            if lower.contains("已签到") || lower.contains("already") || lower.contains("checkin") {
+                return .already
+            }
+            if status >= 400 && status < 500 { return .failed("http \(status) code=\(code) \(msg)") }
+            return .failed("code=\(code) \(msg)")
+        }
+        return .failed("签到端点全部 404")
+    }
+
+    // MARK: - 余额查询
+    func userResource(_ a: WBCreds) async -> WBResource? {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let now = Date()
+        let body: [String: Any] = [
+            "PageNumber": 1,
+            "PageSize": 100,
+            "ProductCode": "p_tcaca",
+            "Status": [0, 3],
+            "PackageEndTimeRangeBegin": df.string(from: now),
+            "PackageEndTimeRangeEnd": df.string(from: now.addingTimeInterval(365.0 * 101 * 24 * 3600)),
+        ]
+        let paths: [String] = a.realm == .global
+            ? ["/billing/meter/get-user-resource", "/v2/billing/meter/get-user-resource"]
+            : ["/v2/billing/meter/get-user-resource"]
+        let base = Self.billingBase(a.realm)
+        for p in paths {
+            let (status, obj) = await post(base + p, headers: billingHeaders(a), body: body)
+            if status == 404 || status == 405 { continue }
+            guard status != 0, status < 400 else { continue }
+            guard (obj["code"] as? Int ?? -1) == 0, let data = obj["data"] as? [String: Any] else { continue }
+            guard let resp = data["Response"] as? [String: Any],
+                  let inner = resp["Data"] as? [String: Any],
+                  let packages = inner["Accounts"] as? [[String: Any]] else { continue }
+
+            var res = WBResource()
+            for pkg in packages {
+                let (r, u, s) = Self.packageRemainUsed(pkg)
+                res.remain += r; res.used += u; res.size += s
+            }
+            if res.size > 0 {
+                let derived = res.size - res.remain
+                if derived > res.used { res.used = derived }
+            }
+            if let dosage = inner["TotalDosage"] as? Int, dosage > res.size {
+                res.size = dosage
+                let derived = res.size - res.remain
+                if derived > res.used { res.used = derived }
+            }
+            return res
+        }
+        return nil
+    }
+
+    /// 与 workbuddy2api billing.go 同口径：Cycle* 优先，Capacity* 兜底
+    static func packageRemainUsed(_ p: [String: Any]) -> (remain: Int, used: Int, size: Int) {
+        func g(_ k: String) -> Int {
+            if let v = p[k] as? Int { return v }
+            if let v = p[k] as? NSNumber { return v.intValue }
+            return 0
+        }
+        let cycleSize = g("CycleCapacitySize"), cycleRemain = g("CycleCapacityRemain"), cycleUsed = g("CycleCapacityUsed")
+        let size0 = g("CapacitySize"), remain0 = g("CapacityRemain"), used0 = g("CapacityUsed")
+        if cycleSize > 0 {
+            var remain = min(max(cycleRemain, 0), cycleSize)
+            var used = cycleSize - remain
+            if cycleUsed > used {
+                used = cycleUsed
+                if cycleSize >= used { remain = cycleSize - used }
+            }
+            return (remain, used, cycleSize)
+        }
+        var used = used0
+        if used == 0 && size0 > remain0 { used = size0 - remain0 }
+        return (remain0, used, size0)
+    }
+
+    // MARK: - token 刷新（X-Refresh-Token 反重放：调用方必须串行）
+    func refreshToken(_ a: WBCreds) async -> WBRefreshOutcome {
+        let url = Self.chatBase(a.realm) + "/v2/plugin/auth/token/refresh"
+        let (status, obj) = await post(url, headers: refreshHeaders(a))
+        if Self.isSessionDeadBody(status, obj) { return .sessionDead }
+        if status == 0 { return .failed("网络错误 \((obj["msg"] as? String) ?? "")") }
+        if status >= 400 { return .failed("http \(status) \((obj["msg"] as? String) ?? "")") }
+        let code = obj["code"] as? Int ?? -1
+        let msg = (obj["msg"] as? String) ?? ""
+        if code != 0 { return .failed("code=\(code) \(msg)") }
+        guard let data = obj["data"] as? [String: Any],
+              let at = data["accessToken"] as? String, !at.isEmpty else {
+            return .sessionDead   // 响应无 accessToken：与 Go 同口径，只能重新登录
+        }
+        let rt = data["refreshToken"] as? String ?? ""
+        let exp = (data["expiresIn"] as? Double) ?? ((data["expiresIn"] as? NSNumber)?.doubleValue ?? 0)
+        let dom = data["domain"] as? String ?? ""
+        return .refreshed(WBTokenPair(accessToken: at, refreshToken: rt, expiresIn: exp, domain: dom))
+    }
+
+    // MARK: - 凭证导入（login.sh 导出的 workbuddy-*.json，单个或数组）
+    struct ImportedAccount {
+        var uid: String
+        var nickname: String
+        var enterpriseId: String
+        var accessToken: String
+        var refreshToken: String
+        var expiresAt: Double
+        var domain: String
+        var realmRaw: String
+    }
+
+    static func parseAuthJSON(_ text: String) -> [ImportedAccount] {
+        guard let data = text.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) else { return [] }
+        let list: [[String: Any]] = {
+            if let arr = obj as? [[String: Any]] { return arr }
+            if let one = obj as? [String: Any] { return [one] }
+            return []
+        }()
+        var out: [ImportedAccount] = []
+        for item in list {
+            let account = item["account"] as? [String: Any] ?? [:]
+            let auth = item["auth"] as? [String: Any] ?? [:]
+            let at = auth["accessToken"] as? String ?? ""
+            guard !at.isEmpty else { continue }
+            out.append(ImportedAccount(
+                uid: account["uid"] as? String ?? "",
+                nickname: account["nickname"] as? String ?? "",
+                enterpriseId: account["enterpriseId"] as? String ?? "",
+                accessToken: at,
+                refreshToken: auth["refreshToken"] as? String ?? "",
+                expiresAt: (auth["expiresAt"] as? Double) ?? ((auth["expiresAt"] as? NSNumber)?.doubleValue ?? 0),
+                domain: auth["domain"] as? String ?? "",
+                realmRaw: auth["realm"] as? String ?? ""))
+        }
+        return out
+    }
+}
