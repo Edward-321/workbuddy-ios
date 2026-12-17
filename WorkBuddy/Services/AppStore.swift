@@ -338,6 +338,74 @@ final class AppStore: ObservableObject {
         return parsed.count
     }
 
+    // MARK: - OAuth 登录入池
+    func addLoggedInAccount(token: WBTokenPair, uid: String, enterpriseId: String,
+                            nickname: String, realmRaw: String) {
+        let expiresAt = Date().timeIntervalSince1970 + (token.expiresIn > 0 ? token.expiresIn : 0)
+        if let i = accounts.firstIndex(where: { !$0.uid.isEmpty && $0.uid == uid }) {
+            accounts[i].token = token.accessToken
+            accounts[i].refreshToken = token.refreshToken
+            accounts[i].enterpriseId = enterpriseId
+            accounts[i].domain = token.domain
+            accounts[i].realm = realmRaw
+            accounts[i].expiresAt = expiresAt
+            accounts[i].state = .ready
+            appendLog("[登录] \(nickname.isEmpty ? uid : nickname) 凭证已更新")
+        } else {
+            let region: WbAccount.AccountRegion = realmRaw == "global" ? .overseas : .domestic
+            accounts.append(WbAccount(
+                alias: nickname.isEmpty ? "WB-\(uid.prefix(8))" : nickname,
+                phone: uid,
+                token: token.accessToken,
+                refreshToken: token.refreshToken,
+                uid: uid,
+                enterpriseId: enterpriseId,
+                domain: token.domain,
+                realm: realmRaw,
+                expiresAt: expiresAt,
+                region: region,
+                state: .ready))
+            appendLog("[登录] \(nickname.isEmpty ? uid : nickname) 已加入账号池")
+        }
+        scheduleSave()
+    }
+
+    /// 单账号签到 + 余额同步（OAuth 登录成功后调用）
+    func checkinAccount(uid: String) {
+        guard !taskBusy else {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await checkinAccountAsync(uid: uid)
+            }
+            return
+        }
+        Task { @MainActor in await checkinAccountAsync(uid: uid) }
+    }
+
+    private func checkinAccountAsync(uid: String) async {
+        guard let i = accounts.firstIndex(where: { $0.uid == uid && $0.enabled }) else { return }
+        taskBusy = true
+        defer { taskBusy = false }
+        guard let c = await ensureFreshToken(i) else { return }
+        let alias = accounts[i].alias
+        switch await WorkBuddyAPI.shared.dailyCheckin(c) {
+        case .ok:
+            accounts[i].lastSign = Date()
+            accounts[i].state = .ready
+            appendLog("[登录] \(alias)：签到成功")
+        case .already:
+            accounts[i].lastSign = Date()
+            appendLog("[登录] \(alias)：今天已签到")
+        case .failed(let e):
+            appendLog("[错误] \(alias) 签到失败：\(e)", level: .error)
+        }
+        if let res = await WorkBuddyAPI.shared.userResource(c) {
+            accounts[i].credits = res.remain
+            appendLog("[登录] \(alias)：余额 \(res.remain)")
+        }
+        scheduleSave()
+    }
+
     func setAccountState(_ id: UUID, _ s: WbAccount.AccountState) {
         if let i = accounts.firstIndex(where: { $0.id == id }) {
             accounts[i].state = s
@@ -438,7 +506,7 @@ final class AppStore: ObservableObject {
     }
 
     // MARK: - 持久化
-    private let storeKey = "wb.store.v1"
+    private let storeKey = "wb.store.v2"
 
     struct Persist: Codable {
         var gateway: GatewayConfig
@@ -480,13 +548,8 @@ final class AppStore: ObservableObject {
     }
 
     private func seedDefaults() {
-        accounts = (1...4).map {
-            WbAccount(alias: "国内-\($0)",
-                      phone: "138****\(String(format: "%04d", $0))",
-                      token: "tk_[REPLACE_ME]\($0)",
-                      region: .domestic,
-                      credits: 3000)
-        }
-        logs.insert(WbLog(text: "首次启动，已载入示例账号 4 个（请到「账号」页导入真实凭证）"), at: 0)
+        // 不再预置模拟账号：账号池只放真实登录/导入的凭证
+        accounts = []
+        logs.insert(WbLog(text: "欢迎使用：到「账号」页点「登录 WorkBuddy 账号」完成真实登录", level: .auto), at: 0)
     }
 }

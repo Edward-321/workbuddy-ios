@@ -4,6 +4,7 @@ import SwiftUI
 struct AccountsView: View {
     @EnvironmentObject var store: AppStore
     @State private var showImport = false
+    @State private var showLogin = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -11,6 +12,31 @@ struct AccountsView: View {
                 AnyView(StatusPill(running: store.isRunning))
             }
             List {
+                Section {
+                    Button {
+                        showLogin = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "person.badge.key.fill")
+                                .foregroundColor(.white)
+                                .frame(width: 28, height: 28)
+                                .background(Color.wbBlue)
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("登录 WorkBuddy 账号")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(.wbTextMain)
+                                Text("App 内发起授权，浏览器完成登录后自动入池")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.wbTextSub)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                } header: {
+                    Text("真实登录")
+                }
+
                 Section {
                     ForEach($store.accounts) { $acc in
                         VStack(alignment: .leading, spacing: 6) {
@@ -49,12 +75,6 @@ struct AccountsView: View {
                     } label: { Label("导入凭证 JSON（workbuddy-*.json）", systemImage: "square.and.arrow.down") }
 
                     Button {
-                        store.accounts.append(WbAccount(alias: "新账号-\(store.accounts.count + 1)",
-                                                        phone: "138****0000",
-                                                        token: "tk_new"))
-                    } label: { Label("手动添加账号", systemImage: "plus.circle.fill") }
-
-                    Button {
                         store.signAllAccounts()
                     } label: { Label("全部一键签到", systemImage: "checkmark.seal.fill") }
 
@@ -72,6 +92,7 @@ struct AccountsView: View {
         }
         .background(Color.wbPageBg)
         .sheet(isPresented: $showImport) { ImportSheet() }
+        .sheet(isPresented: $showLogin) { LoginView() }
     }
 
     private func stateColor(_ s: WbAccount.AccountState) -> Color {

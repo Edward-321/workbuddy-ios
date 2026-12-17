@@ -278,6 +278,89 @@ final class WorkBuddyAPI {
         return .refreshed(WBTokenPair(accessToken: at, refreshToken: rt, expiresIn: exp, domain: dom))
     }
 
+    // MARK: - OAuth 登录（设备授权流，协议来自 workbuddy2api-panel cmd/login）
+    /// login 域专用 UA（官方 CLI 形态，与 billing/chat 头族不同）
+    static let loginUA = "CLI/2.63.2 CodeBuddy/2.63.2"
+
+    private func loginHeaders(_ realm: WBRealm) -> [String: String] {
+        let origin = Self.origin(realm)
+        return [
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": origin,
+            "Referer": origin + "/",
+            "User-Agent": Self.loginUA,
+        ]
+    }
+
+    /// 第 1 步：申请 state + 授权 URL（用户在浏览器/微信里打开完成登录）
+    func authState(_ realm: WBRealm) async -> (state: String, authUrl: String)? {
+        let base = Self.chatBase(realm)
+        let (status, obj) = await post(base + "/v2/plugin/auth/state?platform=CLI",
+                                       headers: loginHeaders(realm), body: [:])
+        guard status < 400, (obj["code"] as? Int ?? -1) == 0,
+              let data = obj["data"] as? [String: Any],
+              let st = data["state"] as? String,
+              let url = data["authUrl"] as? String,
+              !st.isEmpty, !url.isEmpty else {
+            return nil
+        }
+        return (st, url)
+    }
+
+    /// 第 2 步：轮询 token（登录未完成返回 nil，调用方继续轮询）
+    func pollToken(_ realm: WBRealm, state: String) async -> WBTokenPair? {
+        let base = Self.chatBase(realm)
+        guard let u = URL(string: base + "/v2/plugin/auth/token?state=" + state) else { return nil }
+        var req = URLRequest(url: u)
+        req.httpMethod = "GET"
+        for (k, v) in loginHeaders(realm) { req.setValue(v, forHTTPHeaderField: k) }
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard status < 400 else { return nil }
+            guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  (obj["code"] as? Int ?? -1) == 0,
+                  let d = obj["data"] as? [String: Any],
+                  let at = d["accessToken"] as? String, !at.isEmpty else { return nil }
+            let exp = (d["expiresIn"] as? Double) ?? ((d["expiresIn"] as? NSNumber)?.doubleValue ?? 0)
+            return WBTokenPair(accessToken: at,
+                               refreshToken: d["refreshToken"] as? String ?? "",
+                               expiresIn: exp,
+                               domain: d["domain"] as? String ?? "")
+        } catch {
+            return nil
+        }
+    }
+
+    /// 第 3 步：拿账号信息（uid / enterpriseId / nickname）
+    func loginAccount(_ realm: WBRealm, state: String, accessToken: String)
+        async -> (uid: String, enterpriseId: String, nickname: String) {
+        let base = Self.chatBase(realm)
+        guard let u = URL(string: base + "/v2/plugin/login/account?state=" + state) else {
+            return ("", "", "")
+        }
+        var req = URLRequest(url: u)
+        req.httpMethod = "GET"
+        for (k, v) in loginHeaders(realm) { req.setValue(v, forHTTPHeaderField: k) }
+        req.setValue("Bearer " + accessToken, forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode ?? 0 < 400,
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  (obj["code"] as? Int ?? -1) == 0,
+                  let d = obj["data"] as? [String: Any] else {
+                return ("", "", "")
+            }
+            return (d["uid"] as? String ?? "",
+                    d["enterpriseId"] as? String ?? "",
+                    d["nickname"] as? String ?? "")
+        } catch {
+            return ("", "", "")
+        }
+    }
+
     // MARK: - 凭证导入（login.sh 导出的 workbuddy-*.json，单个或数组）
     struct ImportedAccount {
         var uid: String
