@@ -550,6 +550,6 @@ final class AppStore: ObservableObject {
     private func seedDefaults() {
         // 不再预置模拟账号：账号池只放真实登录/导入的凭证
         accounts = []
-        logs.insert(WbLog(text: "欢迎使用：到「账号」页点「登录 WorkBuddy 账号」完成真实登录", level: .auto), at: 0)
+        logs.insert(WbLog(level: .auto, text: "欢迎使用：到「账号」页点「登录 WorkBuddy 账号」完成真实登录"), at: 0)
     }
 }
