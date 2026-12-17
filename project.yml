@@ -45,5 +45,21 @@ targets:
     info:
       path: WorkBuddy/Resources/Info.plist
       properties:
+        CFBundleDisplayName: WorkBuddy
+        CFBundleShortVersionString: "1.2.0"
+        CFBundleVersion: "120"
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UIBackgroundModes: [audio, fetch, processing]
         NSLocalNetworkUsageDescription: 用于在局域网内提供本地模型网关（WorkBuddy 反代）服务。
+        NSBonjourServices: [_workbuddy._tcp]
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+        ITSAppUsesNonExemptEncryption: false
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.workbuddy.console
+            CFBundleURLSchemes: [workbuddy]
