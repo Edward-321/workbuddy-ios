@@ -50,6 +50,18 @@ struct MineView: View {
                                        subtitle: "已开启 · 点击设置自检、厂商放行与悬浮球",
                                        action: {})
                             WBDivider().padding(.leading, 58)
+                            SettingRow(icon: "checkmark.seal", title: "自动签到",
+                                       subtitle: "每天 \(String(format: "%02d", store.gateway.autoSignInHour)):00 后自动调用真实签到接口（含余额同步）",
+                                       showToggle: true,
+                                       toggleOn: Binding(get: { store.gateway.autoSignIn },
+                                                         set: { store.gateway.autoSignIn = $0; store.updateAutoSignSchedule() }))
+                            WBDivider().padding(.leading, 58)
+                            SettingRow(icon: "bolt.horizontal.circle", title: "直连 WorkBuddy",
+                                       subtitle: "直连模式：chat 请求直接打 WorkBuddy 官方接口，不需要上游地址",
+                                       showToggle: true,
+                                       toggleOn: Binding(get: { store.gateway.directMode },
+                                                         set: { store.gateway.directMode = $0 }))
+                            WBDivider().padding(.leading, 58)
                             SettingRow(icon: "slider.horizontal.3", title: "出站与限流",
                                        subtitle: "提示词、思考档位、冷却、熔断、会话粘性",
                                        action: { showEgress = true })
@@ -66,7 +78,7 @@ struct MineView: View {
                     WBCard(padding: 0) {
                         VStack(spacing: 0) {
                             SettingRow(icon: "info", title: "当前版本",
-                                       subtitle: "v1.2.0 · 真实登录 · 签到 · 余额",
+                                       subtitle: "v1.3.0 · 直连 · 自动签到 · 真实登录",
                                        action: { showVersion = true })
                             WBDivider().padding(.leading, 58)
                             SettingRow(icon: "text.bubble", title: "交流群",
@@ -118,6 +130,18 @@ struct GatewaySheet: View {
                         .autocorrectionDisabled()
                         .font(.system(.body, design: .monospaced))
                     Text("账号池把请求转发到 上游 /v1/chat/completions（OpenAI 兼容；留空则转发返回 502）")
+                        .font(.caption).foregroundColor(.secondary)
+                    Toggle("直连 WorkBuddy（不需要上游地址）", isOn: $store.gateway.directMode)
+                    Text("直连模式：用账号池凭证直接请求 WorkBuddy 官方 /v2/chat/completions，SSE 流式透传；关闭则走上面的上游地址")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                Section("自动签到") {
+                    Toggle("开启自动签到（真实接口）", isOn: Binding(
+                        get: { store.gateway.autoSignIn },
+                        set: { store.gateway.autoSignIn = $0; store.updateAutoSignSchedule() }))
+                    Stepper("每天执行时间：\(String(format: "%02d", store.gateway.autoSignInHour)):00",
+                            value: $store.gateway.autoSignInHour, in: 0...23)
+                    Text("开启后：每天到点自动对全部启用账号调用真实签到接口并同步余额（App 在前台或巨魔后台保活时生效）")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 Section("地址") {

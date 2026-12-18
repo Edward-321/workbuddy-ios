@@ -361,6 +361,104 @@ final class WorkBuddyAPI {
         }
     }
 
+    // MARK: - Chat 直连（上游 /v2/chat/completions，SSE 透传）
+    /// 构造上游 chat 请求：CommonHeaders + 账号头 + 归属头 + 会话头族 + body 规整
+    func chatRequest(_ a: WBCreds, body: Data) -> URLRequest? {
+        guard let url = URL(string: Self.chatBase(a.realm) + "/v2/chat/completions") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        var h = commonHeaders(a, accept: "application/json, text/event-stream")
+        h["Authorization"] = "Bearer \(a.accessToken)"
+        h["X-User-Id"] = a.uid
+        if a.realm == .global {
+            h["X-No-Enterprise-Id"] = "1"
+            h["X-Domain"] = "www.workbuddy.ai"
+        } else {
+            if !a.enterpriseId.isEmpty { h["X-Enterprise-Id"] = a.enterpriseId } else { h["X-No-Enterprise-Id"] = "1" }
+            if !a.domain.isEmpty { h["X-Domain"] = a.domain } else { h["X-No-Department-Info"] = "1" }
+        }
+        h["X-Agent-Purpose"] = "conversation"
+        h["X-IDE-Name"] = "WorkBuddy"
+        h["X-IDE-Type"] = "WorkBuddy"
+        h["X-IDE-Version"] = Self.clientVersion
+        h["X-Product"] = "WorkBuddy"
+
+        let msgID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let convReqID = msgID
+        h["X-Conversation-ID"] = msgID
+        h["X-Conversation-Request-ID"] = convReqID
+        h["X-Conversation-Message-ID"] = msgID
+        h["X-Request-ID"] = msgID
+        h["X-Root-Request-ID"] = convReqID
+        h["X-Trace-ID"] = convReqID
+        h["X-B3-TraceId"] = convReqID
+        h["X-B3-SpanId"] = String(msgID.prefix(16))
+        h["X-B3-Sampled"] = "1"
+        for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
+
+        // body 规整（对齐 workbuddy2api PrepareBody 最小集）
+        if var obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
+            obj["stream"] = true
+            if obj["stream_options"] == nil {
+                obj["stream_options"] = ["include_usage": true]
+            }
+            if let mct = obj["max_completion_tokens"], obj["max_tokens"] == nil {
+                obj["max_tokens"] = mct
+                obj.removeValue(forKey: "max_completion_tokens")
+            }
+            req.httpBody = (try? JSONSerialization.data(withJSONObject: obj)) ?? body
+        } else {
+            req.httpBody = body
+        }
+        return req
+    }
+
+    /// SSE 帧规范化：白名单只留 OpenAI 字段（对齐 workbuddy2api normalizeFrame）
+    static func normalizeChunk(_ obj: [String: Any]) -> [String: Any] {
+        var out: [String: Any] = [:]
+        for k in ["id", "object", "created", "model", "system_fingerprint", "service_tier"] {
+            if let v = obj[k], !(v is NSNull) { out[k] = v }
+        }
+        if out["object"] == nil { out["object"] = "chat.completion.chunk" }
+        if out["id"] == nil { out["id"] = "chatcmpl-wb2api" }
+        if let chs = obj["choices"] as? [[String: Any]] {
+            var nchs: [[String: Any]] = []
+            for c in chs {
+                var nc: [String: Any] = [:]
+                if let idx = c["index"] { nc["index"] = idx }
+                var delta: [String: Any] = [:]
+                if let d = c["delta"] as? [String: Any] {
+                    if let v = d["role"] as? String, !v.isEmpty { delta["role"] = v }
+                    if let v = d["content"] as? String, !v.isEmpty { delta["content"] = v }
+                    if let v = d["reasoning_content"] as? String, !v.isEmpty { delta["reasoning_content"] = v }
+                    if let v = d["refusal"] as? String, !v.isEmpty { delta["refusal"] = v }
+                    if let tcs = d["tool_calls"] as? [[String: Any]], !tcs.isEmpty { delta["tool_calls"] = tcs }
+                    if let fc = d["function_call"] as? [String: Any] {
+                        let n = fc["name"] as? String ?? ""
+                        let arg = fc["arguments"] as? String ?? ""
+                        if !n.isEmpty || !arg.isEmpty { delta["function_call"] = fc }
+                    }
+                }
+                nc["delta"] = delta
+                if let fr = c["finish_reason"] as? String, !fr.isEmpty { nc["finish_reason"] = fr } else { nc["finish_reason"] = NSNull() }
+                nchs.append(nc)
+            }
+            out["choices"] = nchs
+        }
+        if let u = obj["usage"] as? [String: Any] {
+            var nu = u
+            if nu["total_tokens"] == nil {
+                let p = (nu["prompt_tokens"] as? Int) ?? ((nu["prompt_tokens"] as? NSNumber)?.intValue ?? 0)
+                let cc = (nu["completion_tokens"] as? Int) ?? ((nu["completion_tokens"] as? NSNumber)?.intValue ?? 0)
+                nu["total_tokens"] = p + cc
+            }
+            out["usage"] = nu
+        } else {
+            out["usage"] = NSNull()
+        }
+        return out
+    }
+
     // MARK: - 凭证导入（login.sh 导出的 workbuddy-*.json，单个或数组）
     struct ImportedAccount {
         var uid: String

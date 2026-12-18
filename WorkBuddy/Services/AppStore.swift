@@ -38,6 +38,7 @@ final class AppStore: ObservableObject {
         }
         lanAddress = Self.localIP() ?? "192.168.1.2"
         scheduleSave()
+        if gateway.autoSignIn { updateAutoSignSchedule() }
     }
 
     // MARK: - 地址
@@ -73,14 +74,14 @@ final class AppStore: ObservableObject {
     private func setupServerHandler() {
         server.handler = { [weak self] method, path, headers, body in
             guard let self else {
-                return (500, [:], UpstreamRouter.errJSON("store gone", code: "internal"))
+                return .full(500, [:], UpstreamRouter.errJSON("store gone", code: "internal"))
             }
 
             // 鉴权
             if let auth = headers["authorization"] {
                 let key = auth.replacingOccurrences(of: "Bearer ", with: "")
                 if !key.isEmpty && key != self.gateway.apiKey && path != "/v1/models" {
-                    return (401, [:], UpstreamRouter.errJSON("invalid api key", code: "invalid_api_key"))
+                    return .full(401, [:], UpstreamRouter.errJSON("invalid api key", code: "invalid_api_key"))
                 }
             }
 
@@ -90,7 +91,7 @@ final class AppStore: ObservableObject {
                     ["id": $0.id, "object": "model", "owned_by": $0.owner]
                 }
                 let obj: [String: Any] = ["object": "list", "data": list]
-                return (200, [:], (try? JSONSerialization.data(withJSONObject: obj)) ?? Data())
+                return .full(200, [:], (try? JSONSerialization.data(withJSONObject: obj)) ?? Data())
 
             case ("POST", "/v1/chat/completions"):
                 return self.handleChatCompletions(body: body)
@@ -102,26 +103,31 @@ final class AppStore: ObservableObject {
                     "total_requests": self.usage.totalRequests,
                     "failures": self.usage.failures
                 ]
-                return (200, [:], (try? JSONSerialization.data(withJSONObject: obj)) ?? Data())
+                return .full(200, [:], (try? JSONSerialization.data(withJSONObject: obj)) ?? Data())
 
             case ("GET", "/health"):
-                return (200, [:], Data(#"{"ok":true}"#.utf8))
+                return .full(200, [:], Data(#"{"ok":true}"#.utf8))
 
             default:
-                return (404, [:], UpstreamRouter.errJSON("not found", code: "not_found"))
+                return .full(404, [:], UpstreamRouter.errJSON("not found", code: "not_found"))
             }
         }
     }
 
-    /// 同步等待上游结果。
-    /// 注意：此函数在 HTTP 服务器的工作队列（非主线程）上执行，
-    /// 因此阻塞等待不会卡住 UI；路由完成后的状态更新通过 Task { @MainActor } 派发。
-    private func handleChatCompletions(body: Data) -> (Int, [String: String], Data) {
+    /// OpenAI 兼容 chat 入口：直连模式 = WorkBuddy 上游 SSE 透传；否则转发到上游地址
+    private func handleChatCompletions(body: Data) -> HTTPServer.HTTPResponse {
         guard let acc = router.pickAccount(accounts, config: egress) else {
             Task { @MainActor in self.usage.failures += 1 }
-            return (429, [:], UpstreamRouter.errJSON("no usable account in pool", code: "no_account"))
+            return .full(429, [:], UpstreamRouter.errJSON("no usable account in pool", code: "no_account"))
         }
+        if gateway.directMode {
+            return directChat(acc: acc, body: body)
+        }
+        return forwardChat(acc: acc, body: body)
+    }
 
+    /// 转发模式：把请求转发到 gateway.upstreamBase（OpenAI 兼容，外部 workbuddy2api 等）
+    private func forwardChat(acc: WbAccount, body: Data) -> HTTPServer.HTTPResponse {
         let sem = DispatchSemaphore(value: 0)
         var result = UpstreamRouter.RouteResult(
             status: 502,
@@ -151,7 +157,103 @@ final class AppStore: ObservableObject {
             }
             self.scheduleSave()
         }
-        return (result.status, [:], result.body)
+        return .full(result.status, [:], result.body)
+    }
+
+    /// 直连模式：选中的账号凭证直接打 WorkBuddy 官方 /v2/chat/completions，
+    /// 上游 SSE 帧逐帧规范化后以 chunked 透传给客户端。
+    private func directChat(acc: WbAccount, body: Data) -> HTTPServer.HTTPResponse {
+        let c = creds(for: acc)
+        guard let req = WorkBuddyAPI.shared.chatRequest(c, body: body) else {
+            return .full(400, [:], UpstreamRouter.errJSON("invalid request body", code: "bad_request"))
+        }
+        let accId = acc.id
+        let alias = acc.alias
+        return .stream(200, ["Content-Type": "text/event-stream; charset=utf-8"], { emit, finish in
+            Task {
+                var gotDone = false
+                var tokens = 0
+                let ssePrefix = Data("data: ".utf8)
+                let sseSuffix = Data("\n\n".utf8)
+                let doneFrame = Data("data: [DONE]\n\n".utf8)
+                do {
+                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                    if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                        var errData = Data()
+                        for try await b in bytes { errData.append(b) }
+                        let errText = String(decoding: errData, as: UTF8.self)
+                        Task { @MainActor in
+                            self.router.markFailure(accId, config: self.egress)
+                            self.usage.failures += 1
+                            self.appendLog("[错误] \(alias) 直连失败 \(http.statusCode): \(errText.prefix(150))", level: .error)
+                        }
+                        let payload: [String: Any] = ["error": [
+                            "message": "upstream http \(http.statusCode): \(errText.prefix(300))",
+                            "type": "upstream_error", "code": "\(http.statusCode)"
+                        ]]
+                        if let d = try? JSONSerialization.data(withJSONObject: payload) {
+                            emit(ssePrefix + d + sseSuffix)
+                        }
+                        emit(doneFrame)
+                        finish()
+                        return
+                    }
+                    var line = Data()
+                    for try await byte in bytes {
+                        if byte == 10 {   // \n
+                            let text = String(decoding: line, as: UTF8.self)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            line = Data()
+                            guard text.hasPrefix("data:") else { continue }
+                            let payload = text.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                            if payload == "[DONE]" {
+                                emit(doneFrame)
+                                gotDone = true
+                                continue
+                            }
+                            guard let obj = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any] else { continue }
+                            if obj["error"] != nil {
+                                if let d = try? JSONSerialization.data(withJSONObject: obj) {
+                                    emit(ssePrefix + d + sseSuffix)
+                                }
+                                continue
+                            }
+                            if let usage = obj["usage"] as? [String: Any] {
+                                if let t = usage["total_tokens"] as? Int { tokens = t }
+                            }
+                            let norm = WorkBuddyAPI.normalizeChunk(obj)
+                            if let d = try? JSONSerialization.data(withJSONObject: norm) {
+                                emit(ssePrefix + d + sseSuffix)
+                            }
+                        } else if byte != 13 {
+                            line.append(byte)
+                        }
+                    }
+                    if !gotDone { emit(doneFrame) }
+                    Task { @MainActor in
+                        self.router.markSuccess(accId)
+                        self.usage.todayRequests += 1
+                        self.usage.totalRequests += 1
+                        self.usage.todayTokens += tokens
+                        self.scheduleSave()
+                    }
+                } catch {
+                    let payload: [String: Any] = ["error": [
+                        "message": error.localizedDescription, "type": "upstream_error"
+                    ]]
+                    if let d = try? JSONSerialization.data(withJSONObject: payload) {
+                        emit(ssePrefix + d + sseSuffix)
+                    }
+                    emit(doneFrame)
+                    Task { @MainActor in
+                        self.router.markFailure(accId, config: self.egress)
+                        self.usage.failures += 1
+                        self.appendLog("[错误] \(alias) 直连流失败: \(error.localizedDescription)", level: .error)
+                    }
+                }
+                finish()
+            }
+        })
     }
 
     // MARK: - 凭证快照
@@ -437,6 +539,48 @@ final class AppStore: ObservableObject {
     func enterForeground() {
         Self.stopAudioKeepAlive()
         lanAddress = Self.localIP() ?? lanAddress
+        runAutoSignIfDue()
+    }
+
+    // MARK: - 自动签到（真实接口，开关 + 每天定时）
+    private var autoSignTimer: Timer?
+    private let autoSignDayKey = "wb.autoSign.day"
+
+    private var todayKey: String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date())
+    }
+
+    /// 开关变化 / 启动时调用：重建定时器并立即检查是否到点
+    func updateAutoSignSchedule() {
+        autoSignTimer?.invalidate()
+        autoSignTimer = nil
+        guard gateway.autoSignIn else {
+            appendLog("[自动] 自动签到已关闭", level: .auto)
+            return
+        }
+        appendLog("[自动] 自动签到已开启：每天 \(String(format: "%02d", gateway.autoSignInHour)):00 后自动调用真实签到接口", level: .auto)
+        let t = Timer(timeInterval: 600, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.runAutoSignIfDue() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        autoSignTimer = t
+        runAutoSignIfDue()
+    }
+
+    /// 到点且今天未执行过 → 对全部启用账号跑真实签到（含余额同步）
+    func runAutoSignIfDue() {
+        guard gateway.autoSignIn else { return }
+        guard !accounts.isEmpty else { return }
+        guard !taskBusy else { return }
+        guard UserDefaults.standard.string(forKey: autoSignDayKey) != todayKey else { return }
+        let hour = Calendar.current.component(.hour, from: Date())
+        let target = min(max(gateway.autoSignInHour, 0), 23)
+        guard hour >= target else { return }
+        UserDefaults.standard.set(todayKey, forKey: autoSignDayKey)
+        appendLog("[自动] 自动签到触发（计划时间 \(String(format: "%02d", target)):00）", level: .auto)
+        signAllAccounts()
     }
 
     // MARK: - 保活（无声音频会话；巨魔环境不受后台限制）

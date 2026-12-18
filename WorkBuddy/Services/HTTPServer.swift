@@ -6,6 +6,13 @@ import Network
 /// 在 iOS 上可以长时间跑（巨魔环境下无后台杀进程限制；自签环境需要 keepAlive 音频或引导式访问）。
 final class HTTPServer {
 
+    /// 响应类型：整包 or 流式（SSE 透传）。
+    enum HTTPResponse {
+        case full(Int, [String: String], Data)
+        /// driver(emit, finish)：emit 发一块数据（自动分块编码），finish 结束响应并关闭连接
+        case stream(Int, [String: String], (@escaping (Data) -> Void, @escaping () -> Void) -> Void)
+    }
+
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "wb.http", attributes: .concurrent)
     private let stateLock = NSLock()
@@ -16,8 +23,8 @@ final class HTTPServer {
     }
     private(set) var port: UInt16 = 8788
 
-    /// 路由回调：(method, path, headers, body) -> (status, headers, body)
-    var handler: ((String, String, [String: String], Data) -> (Int, [String: String], Data))?
+    /// 路由回调：(method, path, headers, body) -> HTTPResponse
+    var handler: ((String, String, [String: String], Data) -> HTTPResponse)?
     /// 日志回调
     var onLog: ((String) -> Void)?
 
@@ -124,10 +131,15 @@ final class HTTPServer {
             }
 
             let body = Data(bodySoFar.prefix(contentLength))
-            let (status, respHeaders, respBody) = self.handler?(method, path, headers, body)
-                ?? (404, [:], Data())
+            let resp = self.handler?(method, path, headers, body)
+                ?? .full(404, [:], Data())
 
-            self.send(conn, status: status, headers: respHeaders, body: respBody)
+            switch resp {
+            case .full(let status, let respHeaders, let respBody):
+                self.send(conn, status: status, headers: respHeaders, body: respBody)
+            case .stream(let status, let respHeaders, let driver):
+                self.sendStream(conn, status: status, headers: respHeaders, driver: driver)
+            }
         }
     }
 
@@ -163,6 +175,50 @@ final class HTTPServer {
 
         conn.send(content: out, completion: .contentProcessed { _ in
             conn.cancel()
+        })
+    }
+
+    /// 流式响应：HTTP/1.1 chunked。emit 可在任意线程多次调用；finish 幂等。
+    private func sendStream(_ conn: NWConnection, status: Int, headers: [String: String],
+                            driver: @escaping (@escaping (Data) -> Void, @escaping () -> Void) -> Void) {
+        var allHeaders = headers
+        allHeaders["Transfer-Encoding"] = "chunked"
+        allHeaders["Cache-Control"] = "no-cache"
+        allHeaders["X-Accel-Buffering"] = "no"
+        allHeaders["Connection"] = "close"
+        allHeaders["Access-Control-Allow-Origin"] = "*"
+        if allHeaders["Content-Type"] == nil {
+            allHeaders["Content-Type"] = "text/event-stream; charset=utf-8"
+        }
+        var h = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
+        for (k, v) in allHeaders { h += "\(k): \(v)\r\n" }
+        h += "\r\n"
+
+        let lock = NSLock()
+        var closed = false
+
+        let emit: (Data) -> Void = { data in
+            guard !data.isEmpty else { return }
+            lock.lock()
+            if closed { lock.unlock(); return }
+            lock.unlock()
+            var frame = Data("\(String(data.count, radix: 16))\r\n".utf8)
+            frame.append(data)
+            frame.append(contentsOf: [13, 10])
+            conn.send(content: frame, completion: .contentProcessed { _ in })
+        }
+        let finish: () -> Void = {
+            lock.lock()
+            if closed { lock.unlock(); return }
+            closed = true
+            lock.unlock()
+            conn.send(content: Data("0\r\n\r\n".utf8), completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+        }
+
+        conn.send(content: Data(h.utf8), completion: .contentProcessed { _ in
+            driver(emit, finish)
         })
     }
 

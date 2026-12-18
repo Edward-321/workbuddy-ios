@@ -135,4 +135,30 @@ struct GatewayConfig: Codable {
     var noTraceLogin: Bool = true         // 无痕登录
     var keepAlive: Bool = true            // 账号保活
     var logRetentionDays: Int = 7
+    var directMode: Bool = false          // 直连 WorkBuddy 上游（不需要上游地址；SSE 透传）
+    var autoSignIn: Bool = false          // 每天定时自动签到（真实接口）
+    var autoSignInHour: Int = 8           // 自动签到执行时间（0-23 时）
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case port, apiKey, upstreamBase, allowLAN, autoStartOnLaunch, noTraceLogin, keepAlive, logRetentionDays
+        case directMode, autoSignIn, autoSignInHour
+    }
+
+    /// 自定义解码：新字段缺省按默认值处理，旧版持久化数据不丢账号
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 8788
+        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? "sk-workbuddy-local"
+        upstreamBase = try c.decodeIfPresent(String.self, forKey: .upstreamBase) ?? ""
+        allowLAN = try c.decodeIfPresent(Bool.self, forKey: .allowLAN) ?? false
+        autoStartOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoStartOnLaunch) ?? true
+        noTraceLogin = try c.decodeIfPresent(Bool.self, forKey: .noTraceLogin) ?? true
+        keepAlive = try c.decodeIfPresent(Bool.self, forKey: .keepAlive) ?? true
+        logRetentionDays = try c.decodeIfPresent(Int.self, forKey: .logRetentionDays) ?? 7
+        directMode = try c.decodeIfPresent(Bool.self, forKey: .directMode) ?? false
+        autoSignIn = try c.decodeIfPresent(Bool.self, forKey: .autoSignIn) ?? false
+        autoSignInHour = try c.decodeIfPresent(Int.self, forKey: .autoSignInHour) ?? 8
+    }
 }
