@@ -10,7 +10,7 @@ final class HTTPServer {
     enum HTTPResponse {
         case full(Int, [String: String], Data)
         /// driver(emit, finish)：emit 发一块数据（自动分块编码），finish 结束响应并关闭连接
-        case stream(Int, [String: String], (@escaping (Data) -> Void, @escaping () -> Void) -> Void)
+        case stream(Int, [String: String], ((Data) -> Void, () -> Void) -> Void)
     }
 
     private var listener: NWListener?
@@ -180,7 +180,7 @@ final class HTTPServer {
 
     /// 流式响应：HTTP/1.1 chunked。emit 可在任意线程多次调用；finish 幂等。
     private func sendStream(_ conn: NWConnection, status: Int, headers: [String: String],
-                            driver: @escaping (@escaping (Data) -> Void, @escaping () -> Void) -> Void) {
+                            driver: @escaping ((Data) -> Void, () -> Void) -> Void) {
         var allHeaders = headers
         allHeaders["Transfer-Encoding"] = "chunked"
         allHeaders["Cache-Control"] = "no-cache"
