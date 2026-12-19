@@ -20,6 +20,7 @@ final class AppStore: ObservableObject {
     @Published var startTime: Date?
     @Published var lanAddress: String = ""
     @Published var taskBusy = false
+    @Published var sites: [SiteCheckin] = []
 
     var autoStartOnLaunch: Bool { gateway.autoStartOnLaunch }
 
@@ -31,6 +32,7 @@ final class AppStore: ObservableObject {
 
     private init() {
         load()
+        loadSites()
         setupServerHandler()
         server.onLog = { [weak self] line in
             guard let self else { return }
@@ -569,18 +571,83 @@ final class AppStore: ObservableObject {
         runAutoSignIfDue()
     }
 
-    /// 到点且今天未执行过 → 对全部启用账号跑真实签到（含余额同步）
+    /// 到点且今天未执行过 → 对全部启用账号跑真实签到（含余额同步）+ 其他站点签到
     func runAutoSignIfDue() {
         guard gateway.autoSignIn else { return }
-        guard !accounts.isEmpty else { return }
         guard !taskBusy else { return }
+        let hasAccounts = !accounts.isEmpty
+        let hasSites = sites.contains { $0.enabled }
+        guard hasAccounts || hasSites else { return }
         guard UserDefaults.standard.string(forKey: autoSignDayKey) != todayKey else { return }
         let hour = Calendar.current.component(.hour, from: Date())
         let target = min(max(gateway.autoSignInHour, 0), 23)
         guard hour >= target else { return }
         UserDefaults.standard.set(todayKey, forKey: autoSignDayKey)
         appendLog("[自动] 自动签到触发（计划时间 \(String(format: "%02d", target)):00）", level: .auto)
-        signAllAccounts()
+        if hasAccounts { signAllAccounts() }
+        siteCheckinAll()
+    }
+
+    // MARK: - 其他站点签到（星驰 / New API）
+    private let sitesKey = "wb.sites.v1"
+
+    private func loadSites() {
+        if let data = UserDefaults.standard.data(forKey: sitesKey),
+           let list = try? JSONDecoder().decode([SiteCheckin].self, from: data), !list.isEmpty {
+            sites = list
+        } else {
+            sites = SiteCheckin.presets()
+        }
+    }
+
+    func persistSites() {
+        if let data = try? JSONEncoder().encode(sites) {
+            UserDefaults.standard.set(data, forKey: sitesKey)
+        }
+    }
+
+    func updateSiteTokens(id: UUID, token: String, refresh: String) {
+        guard let i = sites.firstIndex(where: { $0.id == id }) else { return }
+        sites[i].token = token
+        if !refresh.isEmpty { sites[i].refresh = refresh }
+        sites[i].lastStatus = "令牌已获取，点「立即签到」测试"
+        persistSites()
+        appendLog("[站点] \(sites[i].name) 令牌已更新", level: .auto)
+    }
+
+    func siteCheckinNow(id: UUID) {
+        Task { @MainActor in
+            await performSiteCheckin(id: id)
+        }
+    }
+
+    func siteCheckinAll() {
+        Task { @MainActor in
+            for s in sites where s.enabled {
+                await performSiteCheckin(id: s.id)
+            }
+        }
+    }
+
+    private func performSiteCheckin(id: UUID) async {
+        guard let i = sites.firstIndex(where: { $0.id == id }) else { return }
+        let site = sites[i]
+        let out = await SiteCheckinService.shared.checkin(site)
+        guard let j = sites.firstIndex(where: { $0.id == id }) else { return }
+        sites[j].lastStatus = out.message
+        sites[j].lastCheck = Date()
+        if let t = out.token, !t.isEmpty { sites[j].token = t }
+        if let r = out.refresh, !r.isEmpty { sites[j].refresh = r }
+        if out.ok || out.already { sites[j].lastDay = Self.beijingDay() }
+        persistSites()
+        appendLog("[站点] \(sites[j].name)：\(out.message)", level: out.ok || out.already ? .auto : .error)
+    }
+
+    static func beijingDay() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)
+        return f.string(from: Date())
     }
 
     // MARK: - 保活（无声音频会话；巨魔环境不受后台限制）

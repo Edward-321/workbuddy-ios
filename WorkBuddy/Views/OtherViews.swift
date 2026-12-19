@@ -5,6 +5,7 @@ struct AccountsView: View {
     @EnvironmentObject var store: AppStore
     @State private var showImport = false
     @State private var showLogin = false
+    @State private var showSites = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,6 +36,16 @@ struct AccountsView: View {
                     }
                 } header: {
                     Text("真实登录")
+                }
+
+                Section {
+                    Button {
+                        showSites = true
+                    } label: {
+                        Label("其他站点签到（星驰 / 哈基米）", systemImage: "globe.asia.australia.fill")
+                    }
+                } header: {
+                    Text("第三方站点")
                 }
 
                 Section {
@@ -93,6 +104,7 @@ struct AccountsView: View {
         .background(Color.wbPageBg)
         .sheet(isPresented: $showImport) { ImportSheet() }
         .sheet(isPresented: $showLogin) { LoginView() }
+        .sheet(isPresented: $showSites) { SitesView().environmentObject(store) }
     }
 
     private func stateColor(_ s: WbAccount.AccountState) -> Color {

@@ -51,7 +51,7 @@ struct MineView: View {
                                        action: {})
                             WBDivider().padding(.leading, 58)
                             SettingRow(icon: "checkmark.seal", title: "自动签到",
-                                       subtitle: "每天 \(String(format: "%02d", store.gateway.autoSignInHour)):00 后自动调用真实签到接口（含余额同步）",
+                                       subtitle: "每天 \(String(format: "%02d", store.gateway.autoSignInHour)):00 自动签到：WorkBuddy 账号 + 已启用的第三方站点（星驰/哈基米）",
                                        showToggle: true,
                                        toggleOn: Binding(get: { store.gateway.autoSignIn },
                                                          set: { store.gateway.autoSignIn = $0; store.updateAutoSignSchedule() }))
@@ -78,7 +78,7 @@ struct MineView: View {
                     WBCard(padding: 0) {
                         VStack(spacing: 0) {
                             SettingRow(icon: "info", title: "当前版本",
-                                       subtitle: "v1.3.0 · 直连 · 自动签到 · 真实登录",
+                                       subtitle: "v1.4.0 · 站点签到 · 直连 · 自动签到",
                                        action: { showVersion = true })
                             WBDivider().padding(.leading, 58)
                             SettingRow(icon: "text.bubble", title: "交流群",
@@ -141,7 +141,7 @@ struct GatewaySheet: View {
                         set: { store.gateway.autoSignIn = $0; store.updateAutoSignSchedule() }))
                     Stepper("每天执行时间：\(String(format: "%02d", store.gateway.autoSignInHour)):00",
                             value: $store.gateway.autoSignInHour, in: 0...23)
-                    Text("开启后：每天到点自动对全部启用账号调用真实签到接口并同步余额（App 在前台或巨魔后台保活时生效）")
+                    Text("开启后：每天到点自动签到全部启用账号（WorkBuddy 真实接口）并同步余额，同时给已启用的第三方站点（星驰/哈基米）签到；App 在前台或巨魔后台保活时生效，同日不重复")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 Section("地址") {
