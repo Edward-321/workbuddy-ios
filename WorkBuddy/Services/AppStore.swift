@@ -608,11 +608,24 @@ final class AppStore: ObservableObject {
 
     func updateSiteTokens(id: UUID, token: String, refresh: String) {
         guard let i = sites.firstIndex(where: { $0.id == id }) else { return }
+        guard !token.isEmpty else { return }   // 关闭/抓取失败不清空已有令牌
         sites[i].token = token
         if !refresh.isEmpty { sites[i].refresh = refresh }
         sites[i].lastStatus = "令牌已获取，点「立即签到」测试"
         persistSites()
         appendLog("[站点] \(sites[i].name) 令牌已更新", level: .auto)
+    }
+
+    /// 添加站点账号（同站多号：名称自动编号）
+    func addSite(kind: String, name: String, baseURL: String) {
+        var n = sites.filter { $0.kind == kind && $0.baseURL == baseURL }.count
+        let suffix = n > 0 ? " \(n + 1)" : ""
+        var s = SiteCheckin(kind: kind, name: name + suffix, baseURL: baseURL)
+        s.detail = baseURL
+        sites.append(s)
+        persistSites()
+        appendLog("[站点] 已添加 \(s.name)，请登录获取令牌", level: .auto)
+        n += 1
     }
 
     func siteCheckinNow(id: UUID) {

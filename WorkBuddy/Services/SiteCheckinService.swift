@@ -135,6 +135,46 @@ final class SiteCheckinService {
         return out
     }
 
+    // MARK: - New API 令牌续期（多形态尝试，兼容上游与二开站）
+    /// refresh 可能是：Bearer 用 refresh token（rt 开头）、星驰式 {refresh_token}、或登录 Cookie 串
+    func tryRefreshNewapi(base: String, refresh: String) async -> (token: String, refresh: String)? {
+        guard !refresh.isEmpty else { return nil }
+        // a) Bearer <refresh> 调上游 refresh 端点（二开站常见：refresh token 直接当凭证）
+        if !refresh.contains("=") {
+            let r = await request(base + "/api/user/auth/refresh", method: "POST",
+                                  headers: ["Authorization": "Bearer " + refresh])
+            if r.status < 400, let d = r.obj["data"] as? [String: Any],
+               let at = d["access_token"] as? String, !at.isEmpty {
+                let nr = d["refresh_token"] as? String ?? refresh
+                return (at, nr)
+            }
+            // b) 星驰式 /api/v1/auth/refresh body
+            let r2 = await request(base + "/api/v1/auth/refresh", method: "POST",
+                                  json: ["refresh_token": refresh])
+            if r2.status < 400, let d = r2.obj["data"] as? [String: Any],
+               let at = d["access_token"] as? String, !at.isEmpty {
+                let nr = d["refresh_token"] as? String ?? refresh
+                return (at, nr)
+            }
+        }
+        // c) Cookie 式（上游 new-api 形态）
+        if refresh.contains("=") {
+            let r = await request(base + "/api/user/auth/refresh", method: "POST",
+                                  headers: ["Cookie": refresh])
+            if r.status < 400, (r.obj["success"] as? Bool) == true,
+               let d = r.obj["data"] as? [String: Any],
+               let at = d["access_token"] as? String, !at.isEmpty {
+                var cookie = refresh
+                if let hdr = r.headers as? [String: String], let u = URL(string: base) {
+                    let cs = HTTPCookie.cookies(withResponseHeaderFields: hdr, for: u)
+                    if !cs.isEmpty, let m = Self.merge(cookie: refresh, with: cs) { cookie = m }
+                }
+                return (at, cookie)
+            }
+        }
+        return nil
+    }
+
     // MARK: - New API（gemai.huchan.cn 等）
     private func newapi(_ site: SiteCheckin) async -> SiteCheckinOutcome {
         var base = site.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -145,22 +185,14 @@ final class SiteCheckinService {
 
         func doRefresh() async -> Bool {
             guard !cookie.isEmpty else { return false }
-            let r = await request(base + "/api/user/auth/refresh", method: "POST",
-                                  headers: ["Cookie": cookie])
-            guard r.status < 400, (r.obj["success"] as? Bool) == true,
-                  let d = r.obj["data"] as? [String: Any],
-                  let at = d["access_token"] as? String, !at.isEmpty else { return false }
-            token = at
-            out.token = at
-            // 合并响应 Set-Cookie（refresh cookie 可能轮换）
-            if let hdr = r.headers as? [String: String], let u = URL(string: base) {
-                let cs = HTTPCookie.cookies(withResponseHeaderFields: hdr, for: u)
-                if !cs.isEmpty, let merged = Self.merge(cookie: cookie, with: cs) {
-                    cookie = merged
-                    out.refresh = merged
-                }
+            if let (at, nr) = await Self.shared.tryRefreshNewapi(base: base, refresh: cookie) {
+                token = at
+                cookie = nr
+                out.token = at
+                out.refresh = nr
+                return true
             }
-            return true
+            return false
         }
 
         if token.isEmpty {
