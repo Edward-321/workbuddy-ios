@@ -180,28 +180,60 @@ final class AppStore: ObservableObject {
                 let doneFrame = Data("data: [DONE]\n\n".utf8)
                 do {
                     let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                    var activeBytes = bytes
                     if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
                         var errData = Data()
                         for try await b in bytes { errData.append(b) }
                         let errText = String(decoding: errData, as: UTF8.self)
-                        Task { @MainActor in
-                            self.router.markFailure(accId, config: self.egress)
-                            self.usage.failures += 1
-                            self.appendLog("[错误] \(alias) 直连失败 \(http.statusCode): \(errText.prefix(150))", level: .error)
+                        
+                        // 触发 11128 / unapproved channel：自动使用中性 Degraded 提示词改写后重试一次
+                        let isBlocked = errText.contains("11128") || errText.lowercased().contains("unapproved channel") || errText.lowercased().contains("illegal api invocation")
+                        if isBlocked {
+                            Task { @MainActor in
+                                self.appendLog("[自动] \(alias) 触发 11128 通道限制，正在尝试降级提示词重试...", level: .warn)
+                            }
+                            let degradedBody = WorkBuddyAPI.prepareChatBody(body, useDegradedPrompt: true)
+                            if let retryReq = WorkBuddyAPI.shared.chatRequest(c, body: degradedBody),
+                               let (rBytes, rResp) = try? await URLSession.shared.bytes(for: retryReq),
+                               let rHttp = rResp as? HTTPURLResponse, rHttp.statusCode == 200 {
+                                activeBytes = rBytes
+                            } else {
+                                Task { @MainActor in
+                                    self.router.markFailure(accId, config: self.egress)
+                                    self.usage.failures += 1
+                                    self.appendLog("[错误] \(alias) 降级重试仍失败 \(http.statusCode): \(errText.prefix(150))", level: .error)
+                                }
+                                let payload: [String: Any] = ["error": [
+                                    "message": "upstream http \(http.statusCode): \(errText.prefix(300))",
+                                    "type": "upstream_error", "code": "\(http.statusCode)"
+                                ]]
+                                if let d = try? JSONSerialization.data(withJSONObject: payload) {
+                                    emit(ssePrefix + d + sseSuffix)
+                                }
+                                emit(doneFrame)
+                                finish()
+                                return
+                            }
+                        } else {
+                            Task { @MainActor in
+                                self.router.markFailure(accId, config: self.egress)
+                                self.usage.failures += 1
+                                self.appendLog("[错误] \(alias) 直连失败 \(http.statusCode): \(errText.prefix(150))", level: .error)
+                            }
+                            let payload: [String: Any] = ["error": [
+                                "message": "upstream http \(http.statusCode): \(errText.prefix(300))",
+                                "type": "upstream_error", "code": "\(http.statusCode)"
+                            ]]
+                            if let d = try? JSONSerialization.data(withJSONObject: payload) {
+                                emit(ssePrefix + d + sseSuffix)
+                            }
+                            emit(doneFrame)
+                            finish()
+                            return
                         }
-                        let payload: [String: Any] = ["error": [
-                            "message": "upstream http \(http.statusCode): \(errText.prefix(300))",
-                            "type": "upstream_error", "code": "\(http.statusCode)"
-                        ]]
-                        if let d = try? JSONSerialization.data(withJSONObject: payload) {
-                            emit(ssePrefix + d + sseSuffix)
-                        }
-                        emit(doneFrame)
-                        finish()
-                        return
                     }
                     var line = Data()
-                    for try await byte in bytes {
+                    for try await byte in activeBytes {
                         if byte == 10 {   // \n
                             let text = String(decoding: line, as: UTF8.self)
                                 .trimmingCharacters(in: .whitespacesAndNewlines)

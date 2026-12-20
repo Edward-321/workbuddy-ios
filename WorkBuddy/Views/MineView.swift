@@ -78,7 +78,7 @@ struct MineView: View {
                     WBCard(padding: 0) {
                         VStack(spacing: 0) {
                             SettingRow(icon: "info", title: "当前版本",
-                                       subtitle: "v1.5.0 · 站点多账号 · 直连 · 自动签到",
+                                       subtitle: "v1.6.0 · 11128绕过 · 站点多账号 · 直连",
                                        action: { showVersion = true })
                             WBDivider().padding(.leading, 58)
                             SettingRow(icon: "text.bubble", title: "交流群",

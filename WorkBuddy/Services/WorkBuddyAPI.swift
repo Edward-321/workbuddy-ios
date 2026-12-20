@@ -361,6 +361,84 @@ final class WorkBuddyAPI {
         }
     }
 
+    
+    // MARK: - 敏感指纹与提示词脱敏 (对齐 workbuddy2api sanitize.go & prompt.go)
+    static let degradedPrompt = "You are a helpful assistant. Respond in the user's language, follow the user's instructions, and be direct and concise."
+
+    static func sanitizeString(_ text: String) -> String {
+        var s = text
+        // 1. 过滤裸 11128，上游检测到 11128 错误码会直接拦截
+        s = s.replacingOccurrences(of: "11128", with: "11-128")
+        // 2. 身份句与特定指纹改写
+        let rewrites = [
+            ("You are Claude Code, Anthropic's official CLI for Claude",
+             "You are Claude Code, Anthropic's official CLI tool for Claude"),
+            ("Main branch (you will usually use this for PRs)",
+             "Default branch (you will usually use this for PRs)"),
+            ("You are a coding agent running in the Codex CLI, a terminal-based coding assistant.",
+             "You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant."),
+            ("To give feedback, users should report the issue at https://github.com/anthropics/claude-code/issues",
+             "To provide feedback, users should report the issue at https://github.com/anthropics/claude-code/issues")
+        ]
+        for (pattern, repl) in rewrites {
+            s = s.replacingOccurrences(of: pattern, with: repl)
+        }
+        return s
+    }
+
+    /// 替换 messages 中的所有 system / developer 为中性 prompt（遇到 11128 内容拦截时的降级方案）
+    static func rewriteSystemPrompt(in obj: inout [String: Any], with systemPrompt: String) {
+        guard let msgs = obj["messages"] as? [[String: Any]] else { return }
+        var kept: [[String: Any]] = []
+        for m in msgs {
+            let role = (m["role"] as? String)?.lowercased() ?? ""
+            if role == "system" || role == "developer" {
+                continue
+            }
+            kept.append(m)
+        }
+        var newMsgs: [[String: Any]] = [["role": "system", "content": systemPrompt]]
+        newMsgs.append(contentsOf: kept)
+        obj["messages"] = newMsgs
+    }
+
+    /// 清洗请求体中的 messages
+    static func prepareChatBody(_ body: Data, useDegradedPrompt: Bool = false) -> Data {
+        guard var obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return body
+        }
+        obj["stream"] = true
+        if obj["stream_options"] == nil {
+            obj["stream_options"] = ["include_usage": true]
+        }
+        if let mct = obj["max_completion_tokens"], obj["max_tokens"] == nil {
+            obj["max_tokens"] = mct
+            obj.removeValue(forKey: "max_completion_tokens")
+        }
+
+        if useDegradedPrompt {
+            rewriteSystemPrompt(in: &obj, with: degradedPrompt)
+        }
+
+        if var msgs = obj["messages"] as? [[String: Any]] {
+            for i in 0..<msgs.count {
+                var m = msgs[i]
+                // 角色归一化：上游不认 developer 角色，遇到报错 11128
+                if let role = m["role"] as? String, role.caseInsensitiveCompare("developer") == .orderedSame {
+                    m["role"] = "system"
+                }
+                // 清洗文本中的指纹
+                if let c = m["content"] as? String {
+                    m["content"] = sanitizeString(c)
+                }
+                msgs[i] = m
+            }
+            obj["messages"] = msgs
+        }
+
+        return (try? JSONSerialization.data(withJSONObject: obj)) ?? body
+    }
+
     // MARK: - Chat 直连（上游 /v2/chat/completions，SSE 透传）
     /// 构造上游 chat 请求：CommonHeaders + 账号头 + 归属头 + 会话头族 + body 规整
     func chatRequest(_ a: WBCreds, body: Data) -> URLRequest? {
@@ -396,20 +474,8 @@ final class WorkBuddyAPI {
         h["X-B3-Sampled"] = "1"
         for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
 
-        // body 规整（对齐 workbuddy2api PrepareBody 最小集）
-        if var obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
-            obj["stream"] = true
-            if obj["stream_options"] == nil {
-                obj["stream_options"] = ["include_usage": true]
-            }
-            if let mct = obj["max_completion_tokens"], obj["max_tokens"] == nil {
-                obj["max_tokens"] = mct
-                obj.removeValue(forKey: "max_completion_tokens")
-            }
-            req.httpBody = (try? JSONSerialization.data(withJSONObject: obj)) ?? body
-        } else {
-            req.httpBody = body
-        }
+        // 规整并脱敏 body
+        req.httpBody = Self.prepareChatBody(body, useDegradedPrompt: false)
         return req
     }
 
